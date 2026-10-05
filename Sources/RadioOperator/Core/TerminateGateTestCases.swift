@@ -51,5 +51,22 @@ enum TerminateGateTestCases {
                 currentGeneration: 4, watchdogGeneration: 3, stopping: true),
                 "superseded generation → no-op even while stopping")
         }
+
+        // MARK: - Engine teardown hard timeout (field hang 2026-10-05)
+        // removeTap/stop can wedge forever on a VPIO lock-order inversion. The
+        // bounded path must return either way so the caller — and the UI — is
+        // never frozen: a prompt teardown completes; a wedged one is abandoned.
+        t.test("bounded teardown completes when removeTap returns") { t in
+            let out = MicCapture.runBoundedTeardown(timeout: .seconds(2)) { /* returns at once */ }
+            t.expectEqual(out, .completed, "fast teardown reports completed")
+        }
+        t.test("bounded teardown abandons a wedged removeTap") { t in
+            let wedged = DispatchSemaphore(value: 0)  // never signaled = the lock-order hang
+            let start = Date()
+            let out = MicCapture.runBoundedTeardown(timeout: .milliseconds(100)) { wedged.wait() }
+            t.expectEqual(out, .abandoned, "wedged teardown is abandoned, not awaited forever")
+            t.expect(Date().timeIntervalSince(start) < 2.0, "caller returned at the timeout, never blocked")
+            wedged.signal()  // release the orphaned worker so the test leaves no stuck thread
+        }
     }
 }

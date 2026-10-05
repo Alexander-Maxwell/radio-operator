@@ -23,6 +23,15 @@ final class MicCapture: @unchecked Sendable {
 
     private var engine = AVAudioEngine()
     private let lock = NSLock()
+    // Serial queue that owns every blocking AVAudioEngine teardown. `removeTap` +
+    // `stop` can wedge forever on a VPIO lock-order inversion (the render path
+    // holds the RealtimeMessenger recursive_mutex mid-callback; field hang
+    // 2026-10-05). Run on the main thread that froze the menu-bar UI. Off-main
+    // and serial here, and each teardown is hard-bounded by engineTeardownTimeout
+    // so a wedged removeTap is abandoned on its own orphaned thread instead of
+    // freezing the UI or blocking the next stop.
+    private let teardownQueue = DispatchQueue(label: "RadioOperator.MicCapture.teardown", qos: .userInitiated)
+    static let engineTeardownTimeout: DispatchTimeInterval = .seconds(3)
     private var subscribers: [UUID: Subscriber] = [:]
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
@@ -214,18 +223,47 @@ final class MicCapture: @unchecked Sendable {
         }
     }
 
+    enum TeardownOutcome: Equatable { case completed, abandoned }
+
+    /// Runs `teardown` on a background thread and waits up to `timeout`.
+    /// `.completed` if it finished in time, `.abandoned` if the timeout elapsed
+    /// first — the block is then left running on its orphaned thread (a wedged
+    /// removeTap stays there, never on the caller). Pure of MicCapture state so
+    /// the timeout path is unit-testable without a live engine.
+    @discardableResult
+    static func runBoundedTeardown(timeout: DispatchTimeInterval,
+                                   _ teardown: @escaping () -> Void) -> TeardownOutcome {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async { teardown(); done.signal() }
+        return done.wait(timeout: .now() + timeout) == .timedOut ? .abandoned : .completed
+    }
+
+    /// Detach the running engine from all shared state (fast, under `lock`) and
+    /// hand its blocking teardown to the bounded background path. Returns at once
+    /// so NO caller — not even one on the main actor — can be frozen by a wedged
+    /// removeTap. A fresh placeholder replaces `engine`; the detached teardown is
+    /// then the only thing that touches the old one, and the next start rebuilds.
     private func stopEngineLocked(clearFormat: Bool) {
         if let configObserver {
             NotificationCenter.default.removeObserver(configObserver)
             self.configObserver = nil
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        let old = engine
+        engine = AVAudioEngine()
         converter = nil
         if clearFormat {
             outputFormat = nil
         }
         lastBufferAt = nil
+        // ponytail: brief tap overlap on a rebuild (device-change / self-heal)
+        // is harmless — removeTap returns in ms off the wedge path, so the old
+        // engine's tap stops long before the new engine's silence watchdog (1.3s).
+        teardownQueue.async {
+            MicCapture.runBoundedTeardown(timeout: MicCapture.engineTeardownTimeout) {
+                old.inputNode.removeTap(onBus: 0)
+                old.stop()
+            }
+        }
     }
 
     /// After each engine start, verify the mic is actually delivering audio and

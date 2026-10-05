@@ -395,7 +395,11 @@ final class MeetingController: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
-            // Finalize both channels (bounded).
+            // Finalize both channels (bounded). unsubscribe() returns immediately:
+            // MicCapture does the engine stop + removeTap off-main and hard-bounded
+            // (field hang 2026-10-05 — a wedged removeTap on this actor froze the
+            // menu-bar UI). Keep it non-blocking; the teardown watchdog below is the
+            // backstop for the async drain, not for a frozen main thread.
             if let micToken = self.micToken {
                 MicCapture.shared.unsubscribe(micToken)
                 self.micToken = nil
