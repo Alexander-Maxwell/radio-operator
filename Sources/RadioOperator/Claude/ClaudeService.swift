@@ -540,7 +540,28 @@ final class ClaudeService: @unchecked Sendable {
         // only PRE-APPROVES read tools; it does not remove anything, so pair it
         // with an explicit deny list (deny rules beat any inherited allow rules)
         // to actually keep Bash/Write/WebFetch off the subprocess.
-        return try await runCLI(prompt: prompt, cwd: nil, allowedTools: "Read,Grep,Glob", timeout: timeout)
+        // The claude CLI fails transiently under concurrent-process load (it
+        // mislabels this as "low max file descriptors"); summaries and titles are
+        // idempotent text transforms, so retry with backoff rather than surface a
+        // one-off spawn failure. A cancellation (quit) and a missing CLI are never
+        // retried.
+        var lastError: Error?
+        for attempt in 0..<3 {
+            do {
+                return try await runCLI(prompt: prompt, cwd: nil,
+                                        allowedTools: "Read,Grep,Glob", timeout: timeout)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled { throw error }
+                if case ClaudeError.cliNotFound = error { throw error }
+                lastError = error
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64(2_000_000_000) * UInt64(attempt + 1))
+                }
+            }
+        }
+        throw lastError ?? ClaudeError.noOutput
     }
 
     /// Wraps Process so the task-cancellation handler can reach it across

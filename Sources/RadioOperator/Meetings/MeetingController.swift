@@ -214,17 +214,32 @@ final class MeetingController: ObservableObject {
         do {
             let micRecorder = self.micRecorder
             let meGate = LevelGate()
-            micToken = try MicCapture.shared.subscribe(format: format, onBuffer: { buffer in
-                mic.feed(buffer)
-                micRecorder?.write(buffer)
-            }, onLevel: { level in
-                // Fires per audio buffer; gate before touching the MainActor.
-                guard meGate.shouldPublish(level) else { return }
-                Task { @MainActor in
-                    AppState.shared.micLevel = level
-                    AppState.shared.meetingMeLevel = level
-                }
-            })
+            // Build/start the engine OFF the main actor: engine.start() and the
+            // VPIO reconfigure are synchronous AVFoundation calls that can hang
+            // the UI the same way the stop-side removeTap did. startPipelines runs
+            // on the main actor here, so a plain Task would inherit it — detached
+            // forces it off.
+            let token = try await Task.detached(priority: .userInitiated) {
+                try MicCapture.shared.subscribe(format: format, onBuffer: { buffer in
+                    mic.feed(buffer)
+                    micRecorder?.write(buffer)
+                }, onLevel: { level in
+                    // Fires per audio buffer; gate before touching the MainActor.
+                    guard meGate.shouldPublish(level) else { return }
+                    Task { @MainActor in
+                        AppState.shared.micLevel = level
+                        AppState.shared.meetingMeLevel = level
+                    }
+                })
+            }.value
+            // A stop can race in while the engine was starting; the stop path
+            // then ran with micToken still nil, so release here to avoid leaving
+            // the engine hot.
+            guard active, !stopping else {
+                MicCapture.shared.unsubscribe(token)
+                return
+            }
+            micToken = token
         } catch {
             failStart("Microphone unavailable: \(error.localizedDescription)")
             return
