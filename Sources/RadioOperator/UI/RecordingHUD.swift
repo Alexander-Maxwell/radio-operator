@@ -164,7 +164,17 @@ struct RecordingHUDView: View {
 
     private var meters: some View {
         VStack(alignment: .leading, spacing: 9) {
-            meterRow("YOU", Theme.speakerMe, level: state.meetingMeLevel)
+            if state.meetingMicSilent {
+                HStack(spacing: 11) {
+                    trackLabel("YOU", Theme.speakerMe)
+                    Text("no mic audio, check input & permissions")
+                        .font(Theme.display(11))
+                        .foregroundStyle(Theme.amber)
+                }
+                .frame(height: 22)   // match meterRow so a silent flap can't change height
+            } else {
+                meterRow("YOU", Theme.speakerMe, level: state.meetingMeLevel)
+            }
             if state.meetingDegradedNoTap {
                 HStack(spacing: 11) {
                     trackLabel("THEM", Theme.speakerRemote)

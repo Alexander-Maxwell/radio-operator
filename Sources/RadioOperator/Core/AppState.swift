@@ -43,6 +43,10 @@ final class AppState: ObservableObject {
     @Published var meetingVolatileThem: String = ""
     /// True when system-audio capture failed and the meeting is mic-only.
     @Published var meetingDegradedNoTap: Bool = false
+    /// True when the mic is delivering pure silence and could not self-heal
+    /// (MicCapture posted .micCapturePersistentSilence) — so a dead-mic meeting
+    /// is not recorded silently with no signal. Reset on each meeting start.
+    @Published var meetingMicSilent: Bool = false
     @Published var meetingRetainingAudio: Bool = false
     /// Meeting meter levels (0–1), throttled at the source to ≤ ~12 Hz.
     @Published var meetingMeLevel: Float = 0

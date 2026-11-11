@@ -81,7 +81,20 @@ final class MeetingController: ObservableObject {
     @Published private(set) var lookupNotice: String?
     private var lookupNoticeTask: Task<Void, Never>?
 
-    private init() {}
+    private var silenceObserver: NSObjectProtocol?
+
+    private init() {
+        // Surface a persistent mic-silence that MicCapture could not self-heal
+        // (VPIO/AEC silenced the mic) so a live meeting is not recorded silently.
+        // Only meaningful during a meeting; the flag is reset on each start.
+        silenceObserver = NotificationCenter.default.addObserver(
+            forName: .micCapturePersistentSilence, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in
+                if AppState.shared.meetingActive { AppState.shared.meetingMicSilent = true }
+            }
+        }
+    }
 
     var isActive: Bool { active }
 
@@ -123,6 +136,7 @@ final class MeetingController: ObservableObject {
         AppState.shared.meetingVolatileMe = ""
         AppState.shared.meetingVolatileThem = ""
         AppState.shared.meetingDegradedNoTap = false
+        AppState.shared.meetingMicSilent = false
         AppState.shared.meetingRetainingAudio = SettingsStore.shared.data.retainAudio
 
         // Crash-safety: the note exists on disk from minute zero and is

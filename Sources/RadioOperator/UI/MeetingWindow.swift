@@ -45,6 +45,9 @@ struct MeetingWindowView: View {
                 if state.meetingDegradedNoTap {
                     StateChip(text: "MIC ONLY", color: Theme.amber)
                 }
+                if state.meetingMicSilent {
+                    StateChip(text: "NO MIC AUDIO", color: Theme.amber)
+                }
                 if state.meetingRetainingAudio {
                     Image(systemName: "recordingtape")
                         .font(.system(size: 12))
