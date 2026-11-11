@@ -23,6 +23,13 @@ final class MicCapture: @unchecked Sendable {
 
     private var engine = AVAudioEngine()
     private let lock = NSLock()
+    // Blocking AVFoundation teardown (removeTap / engine.stop) runs here, never
+    // on the caller's thread. `removeTap(onBus:)` can block on the audio render
+    // thread's realtime mutex; on the main thread that froze the whole UI (the
+    // meeting-stop deadlock). Concurrent + each teardown owns a DETACHED engine,
+    // so one wedged teardown can never block another or the caller.
+    private let teardownQueue = DispatchQueue(
+        label: "MicCapture.teardown", qos: .userInitiated, attributes: .concurrent)
     private var subscribers: [UUID: Subscriber] = [:]
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
@@ -219,14 +226,32 @@ final class MicCapture: @unchecked Sendable {
             NotificationCenter.default.removeObserver(configObserver)
             self.configObserver = nil
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        // Detach the live engine and reset state SYNCHRONOUSLY (so a concurrent
+        // subscribe builds a clean one and `isCapturing` is already false), then
+        // do the blocking removeTap/stop off-thread on the detached engine. The
+        // caller — including MeetingController.stop on the main actor — returns
+        // immediately, so a wedged removeTap can no longer freeze the UI.
+        let old = engine
+        engine = AVAudioEngine()
         converter = nil
         if clearFormat {
             outputFormat = nil
         }
         lastBufferAt = nil
+        teardownQueue.async {
+            old.inputNode.removeTap(onBus: 0)
+            old.stop()
+        }
     }
+
+    #if DEBUG
+    /// Test seam: runs `work` through the exact off-thread path the engine
+    /// teardown uses, so a test can assert a wedged teardown never blocks the
+    /// caller (the meeting-stop deadlock). Not compiled into release builds.
+    func _testRunOnTeardownQueue(_ work: @escaping @Sendable () -> Void) {
+        teardownQueue.async(execute: work)
+    }
+    #endif
 
     /// After each engine start, verify the mic is actually delivering audio and
     /// not just silent buffers (the VPIO/AEC-silences-mic signature). Self-heals

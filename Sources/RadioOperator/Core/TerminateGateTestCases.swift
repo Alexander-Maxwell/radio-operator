@@ -51,5 +51,24 @@ enum TerminateGateTestCases {
                 currentGeneration: 4, watchdogGeneration: 3, stopping: true),
                 "superseded generation → no-op even while stopping")
         }
+
+        // MARK: - Engine teardown never blocks the caller (meeting-stop deadlock)
+        // MicCapture.stopEngineLocked does the blocking removeTap/stop off-thread
+        // so the main actor (MeetingController.stop) can never freeze on the audio
+        // realtime mutex. Proves the dispatch is async: a regression to an inline
+        // call makes `ranOnCaller` true → clean FAIL, no hang.
+        #if DEBUG
+        t.test("engine teardown runs off the caller's thread") { t in
+            let done = DispatchSemaphore(value: 0)
+            let callerThread = Thread.current
+            var ranOnCaller = true
+            MicCapture.shared._testRunOnTeardownQueue {
+                ranOnCaller = (Thread.current == callerThread)
+                done.signal()
+            }
+            t.expect(done.wait(timeout: .now() + 2) == .success, "teardown executed")
+            t.expect(!ranOnCaller, "teardown ran on a background thread, not the caller")
+        }
+        #endif
     }
 }
