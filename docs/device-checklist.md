@@ -69,6 +69,17 @@ check per line.
       that survives the summary. "Can you hear me?" and a question about
       something not in your notes fire nothing. Stop mid-lookup → no `claude`
       child survives (`pgrep -fl "claude -p"`).
+- [ ] Call detection (Settings → "Auto-start on call" ON, broad OFF). Logs:
+      `log stream --predicate 'process == "RadioOperator"' | grep -E "call detect|auto-st"`.
+      - Slack open, no huddle → nothing records.
+      - Start a Slack huddle → within ~2 s "Recording started · Slack call
+        detected"; log `auto-start: com.tinyspeck.slackmacgap on the mic`.
+      - Leave the huddle, stay quiet → about 60 s later the meeting stops
+        itself ("Recording stopped"); log `auto-stop: … stopping`.
+      - Chrome: open a Meet call → records; a dictation site on the mic → no.
+      - Manual Record, join a huddle, leave it → a "Call ended?" notification
+        with Stop recording; nothing stops on its own.
+      - Photo Booth / `--probe-capture` on the mic → log `not a call`.
 
 ## 4. Command Mode smoke (D6)
 

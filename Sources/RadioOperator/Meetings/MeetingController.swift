@@ -53,6 +53,11 @@ final class MeetingController: ObservableObject {
     private var sawRealSpeech = false
     /// One-shot grace-window check that discards a silent auto-start.
     private var autoCancelTimer: Timer?
+    /// Auto-stop: the call app this meeting is bound to, when it left the mic,
+    /// and when either track last had sound. Evaluated on the 1 s tick.
+    private var callEnd = CallEndTracker(autoStarted: false, boundApp: nil, start: Date())
+    /// Written from the audio threads (mic + tap level), read on the tick.
+    private let soundClock = SoundClock()
     /// Live lookup (opt-in): at most one Claude call in flight for a question
     /// heard on either channel. The gate lives in QuestionDetector; the
     /// generation lets a cancelled lookup's cleanup never touch a newer one.
@@ -103,12 +108,17 @@ final class MeetingController: ObservableObject {
 
     // MARK: - Start
 
-    func start(autoStarted: Bool = false) {
+    /// - Parameter callAppID: the call app on the mic that auto-started this
+    ///   meeting (auto-stop watches it). A manual meeting binds to the first
+    ///   call app seen on the mic while it runs.
+    func start(autoStarted: Bool = false, callAppID: String? = nil) {
         guard !active, !stopping else { return }
         active = true
         stopping = false
         self.autoStarted = autoStarted
         sawRealSpeech = false
+        callEnd = CallEndTracker(autoStarted: autoStarted, boundApp: callAppID, start: Date())
+        soundClock.reset()
         banner = nil
         summaryPhase = .none
         userNotes = ""
@@ -228,6 +238,7 @@ final class MeetingController: ObservableObject {
         do {
             let micRecorder = self.micRecorder
             let meGate = LevelGate()
+            let soundClock = self.soundClock
             // Build/start the engine OFF the main actor: engine.start() and the
             // VPIO reconfigure are synchronous AVFoundation calls that can hang
             // the UI the same way the stop-side removeTap did. startPipelines runs
@@ -238,6 +249,7 @@ final class MeetingController: ObservableObject {
                     mic.feed(buffer)
                     micRecorder?.write(buffer)
                 }, onLevel: { level in
+                    soundClock.mark(level)
                     // Fires per audio buffer; gate before touching the MainActor.
                     guard meGate.shouldPublish(level) else { return }
                     Task { @MainActor in
@@ -261,6 +273,7 @@ final class MeetingController: ObservableObject {
 
         let systemRecorder = self.systemRecorder
         let themGate = LevelGate()
+        let soundClock = self.soundClock
         tap.onBuffer = { buffer in
             system.feed(buffer)
             systemRecorder?.write(buffer)
@@ -268,6 +281,7 @@ final class MeetingController: ObservableObject {
             // int16), which rmsLevel can't read — amplitude(of:) can. Same
             // ×12 UI gain as the mic meter.
             let level = min(1, MicCapture.amplitude(of: buffer).rms * 12)
+            soundClock.mark(level)
             guard themGate.shouldPublish(level) else { return }
             Task { @MainActor in AppState.shared.meetingThemLevel = level }
         }
@@ -483,7 +497,10 @@ final class MeetingController: ObservableObject {
         // Real speech (not a bracketed "[… transcription lost]" honesty marker)
         // means this is a genuine call, so the phantom check won't discard it.
         let text = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty, !text.hasPrefix("[") { sawRealSpeech = true }
+        if !text.isEmpty, !text.hasPrefix("[") {
+            sawRealSpeech = true
+            callEnd.observeSound(at: Date())
+        }
         let kept = assembler.ingest(event)
         AppState.shared.meetingUtterances = assembler.utterances
         AppState.shared.meetingVolatileMe = assembler.volatileMe
@@ -564,6 +581,35 @@ final class MeetingController: ObservableObject {
         elapsedText = String(format: "%02d:%02d", s / 60, s % 60)
         if s >= 3600 {
             elapsedText = String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        checkCallEnded()
+    }
+
+    // MARK: - Auto-stop
+
+    /// The call apps on the mic now (from the app's mic-process feed).
+    func observeCalls(_ appIDs: Set<String>) {
+        guard active, !stopping else { return }
+        callEnd.observeCalls(appIDs, at: Date())
+    }
+
+    /// Call over = the bound call app off the mic 30 s AND both tracks quiet
+    /// 60 s. An auto-started meeting stops; a manual one asks (notification).
+    private func checkCallEnded() {
+        guard active, !stopping else { return }
+        if let t = soundClock.lastSound { callEnd.observeSound(at: t) }
+        switch callEnd.evaluate(now: Date()) {
+        case .none:
+            break
+        case .stop:
+            NSLog("RadioOperator auto-stop: \(callEnd.boundApp ?? "?") off the mic ≥\(Int(CallEndPolicy.offMicGrace))s and quiet ≥\(Int(CallEndPolicy.quietWindow))s — stopping")
+            stop()
+            MeetingController.notify(title: "Recording stopped",
+                                     body: "The call ended. Your notes are being saved.")
+        case .ask:
+            NSLog("RadioOperator auto-stop: \(callEnd.boundApp ?? "?") left the mic on a manual meeting — asking")
+            banner = "The call seems to have ended. Stop recording when you're done."
+            CallEndedNotifications.ask()
         }
     }
 

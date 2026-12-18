@@ -478,12 +478,12 @@ struct MeetingsPane: View {
             Card(title: "Capture") {
                 VStack(spacing: 0) {
                     SettingRow(title: "Auto-start on call",
-                               desc: "Begins capture when a call app opens your mic — Zoom, FaceTime, Webex, the Google Meet app. Your own dictation never triggers it.") {
+                               desc: "Begins capture when a call app is using your mic — Zoom, Teams, Slack huddles, FaceTime, Webex, Discord, or Meet / Teams / Zoom in a browser tab. Slack just being open never counts. Stops itself when the call ends; your own dictation never triggers it.") {
                         Toggle("", isOn: $settings.data.autoStartOnMic).labelsHidden()
                     }
                     cardDivider()
                     SettingRow(title: "Also on any mic activity",
-                               desc: "Extends auto-start to calls we can't detect by app — Google Meet in a browser tab, Slack huddles. A start with no speech in 15 seconds discards itself.") {
+                               desc: "Extends auto-start to any other app that opens the mic. A start with no speech in 15 seconds discards itself.") {
                         Toggle("", isOn: $settings.data.autoStartBroad).labelsHidden()
                     }
                     cardDivider()

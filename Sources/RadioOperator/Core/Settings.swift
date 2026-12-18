@@ -225,15 +225,15 @@ struct SettingsData: Codable, Sendable {
     var micDeviceUID: String? = nil
     var historyRetention: HistoryRetention = .keep
     var launchAtLogin: Bool = false
-    /// Auto-start a meeting the instant another app grabs the microphone
-    /// (Zoom, Meet, Teams, Slack, FaceTime). We only fire while idle, so our
-    /// own dictation or meeting capture never self-triggers.
+    /// Auto-start a meeting when a call app is ON the microphone (Zoom, Teams,
+    /// Slack huddles, FaceTime, Webex, Discord, or a browser on a Meet / Teams /
+    /// Zoom page), judged per process (ConferencingApps.detectCalls). We only
+    /// fire while idle, and our own process is never a call. Auto-started
+    /// meetings stop themselves when the call ends (CallEndTracker).
     var autoStartOnMic: Bool = true
-    /// Broaden auto-start to fire on ANY mic activity while idle — for calls we
-    /// can't identify by app: Google Meet in a browser tab, Slack huddles. OFF by
-    /// default (only per-call apps trigger). When ON, false starts are cleaned up
-    /// by the no-speech self-discard, at the cost of the occasional brief phantom
-    /// HUD when some other app opens the mic.
+    /// Broaden auto-start to ANY other app on the mic while idle. OFF by
+    /// default. When ON, false starts are cleaned up by the no-speech
+    /// self-discard, at the cost of the occasional brief phantom HUD.
     var autoStartBroad: Bool = false
     /// Look up questions heard during a meeting (yours or anyone's on the
     /// call) in your notes with Claude while the call is running. OFF by

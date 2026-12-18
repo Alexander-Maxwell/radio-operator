@@ -57,9 +57,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var elapsedMenuTimer: Timer?
     private var micActivityMonitor: MicActivityMonitor?
 
-    /// Posted when another app starts using the mic (a call begins). Nonisolated
-    /// so the mic monitor's `@Sendable` callback can reference it off the main actor.
-    nonisolated static let micActivatedNote = Notification.Name("radiooperator.micActivated")
+    /// Call apps on the mic at the last reading: auto-start fires only on an
+    /// app NEWLY on the mic, so a discarded phantom or a manual stop never re-arms
+    /// until that app lets go and comes back.
+    private var callAppsOnMic = Set<String>()
+    /// Last non-call mic holders logged, so a bare mic-open is logged once.
+    private var loggedBareMic = Set<String>()
+    private var loggedNoAX = false
 
     /// URL-scheme automation (`radiooperator://…`, Shortcuts-callable via
     /// "Open URLs"). The kAEGetURL handler must be registered here — by
@@ -110,18 +114,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // before any meeting never inherits it.
         MicCapture.shared.voiceProcessing = false
 
-        // Auto-start a meeting when another app grabs the mic (a call begins).
+        // Call detection: watch WHICH processes hold the mic. A call app (or a
+        // browser on a Meet/Teams/Zoom page) newly on the mic auto-starts a
+        // meeting; the same feed lets an auto-started meeting stop itself when
+        // the call app lets go (see CallEndTracker).
         let monitor = MicActivityMonitor()
-        monitor.onActivated = {
-            NotificationCenter.default.post(name: AppDelegate.micActivatedNote, object: nil)
+        monitor.onChange = { [weak self] processes in
+            Task { @MainActor in self?.micProcessesChanged(processes) }
         }
         monitor.start()
         micActivityMonitor = monitor
-        NotificationCenter.default.addObserver(
-            forName: AppDelegate.micActivatedNote, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.autoStartMeetingIfIdle() }
-        }
+        CallEndedNotifications.register()
 
         // Reconcile the login item with the setting (registration can be
         // dropped externally via System Settings).
@@ -375,47 +378,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Mic-activity auto-start. Fires on the idle→running edge only when a known
-    /// conferencing app is actually running (so a bare mic-open — a website, our
-    /// own out-of-process probe — never arms a phantom recording), we aren't the
-    /// cause, and no meeting is live; then re-confirms a beat later to ignore
-    /// transient mic blips. The started meeting is marked auto-started so it
-    /// self-discards if no conversation follows, and it announces itself so it
-    /// is never a silent surprise.
-    @MainActor private func autoStartMeetingIfIdle() {
-        // A bare mic-open with no per-call app is the common false trigger (a
-        // website's mic check, our own probe). Log it and bail, so a later "why
-        // did it record?" has a trail (metadata only — no content).
-        let broad = SettingsStore.shared.data.autoStartBroad
-        guard ConferencingApps.aCallAppIsRunning() || broad else {
-            if SettingsStore.shared.data.autoStartOnMic,
-               !MicCapture.shared.isCapturing, !MeetingController.shared.isActive {
-                NSLog("RadioOperator auto-start: mic opened but no per-call app running — not recording")
+    /// The calls on the mic in a snapshot of mic-holding processes.
+    @MainActor private func currentCalls(_ processes: [MicProcess]) -> [DetectedCall] {
+        ConferencingApps.detectCalls(
+            onMic: processes,
+            running: ConferencingApps.runningBundleIDs(),
+            ownPID: ProcessInfo.processInfo.processIdentifier,
+            broad: SettingsStore.shared.data.autoStartBroad,
+            windowTitles: { [weak self] id in
+                if !AXIsProcessTrusted(), self?.loggedNoAX == false {
+                    self?.loggedNoAX = true
+                    NSLog("RadioOperator call detect: a browser is on the mic but Accessibility is not granted — can't read its window title, so web calls are not detected")
+                }
+                return ConferencingApps.windowTitles(bundleID: id)
+            })
+    }
+
+    /// Mic-holder change (or a 3 s re-read while something is on the mic).
+    /// Feeds the live meeting's auto-stop, then auto-starts on a call app
+    /// newly on the mic. Logs metadata only (bundle IDs), never titles.
+    @MainActor private func micProcessesChanged(_ processes: [MicProcess]) {
+        let calls = currentCalls(processes)
+        let ids = Set(calls.map(\.appID))
+        MeetingController.shared.observeCalls(ids)
+
+        let others = Set(processes
+            .filter { !ConferencingApps.isOwn($0, ownPID: ProcessInfo.processInfo.processIdentifier) }
+            .map { $0.enclosingAppID ?? ($0.bundleID.isEmpty ? "pid:\($0.pid)" : $0.bundleID) })
+            .subtracting(ids)
+        if !others.isEmpty, others != loggedBareMic, SettingsStore.shared.data.autoStartOnMic {
+            NSLog("RadioOperator call detect: mic held by \(others.sorted()) — not a call, not recording")
+        }
+        loggedBareMic = others
+
+        let fresh = calls.filter { !callAppsOnMic.contains($0.appID) }
+        callAppsOnMic = ids
+        if let call = fresh.first { autoStartMeetingIfIdle(for: call) }
+    }
+
+    /// Auto-start for a call app newly on the mic, when we aren't the cause and
+    /// no meeting is live; re-confirmed a beat later from a fresh Core Audio
+    /// read so a transient grab never arms. The meeting is marked auto-started
+    /// (self-discards with no speech in 15 s, stops itself when the call ends)
+    /// and announces itself so it is never a silent surprise.
+    @MainActor private func autoStartMeetingIfIdle(for call: DetectedCall) {
+        let enabled = SettingsStore.shared.data.autoStartOnMic
+        guard MicActivityMonitor.shouldAutoStart(
+            settingEnabled: enabled,
+            weAreCapturing: MicCapture.shared.isCapturing,
+            meetingActive: MeetingController.shared.isActive,
+            callOnMic: true) else {
+            // Dictating when the call began: forget the edge so the next re-read
+            // (every 3 s while the call holds the mic) tries again once free.
+            if enabled, MicCapture.shared.isCapturing, !MeetingController.shared.isActive {
+                callAppsOnMic.remove(call.appID)
             }
             return
         }
-        guard MicActivityMonitor.shouldAutoStart(
-            settingEnabled: SettingsStore.shared.data.autoStartOnMic,
-            weAreCapturing: MicCapture.shared.isCapturing,
-            meetingActive: MeetingController.shared.isActive,
-            conferencingAppRunning: true) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let self,
+            guard let self else { return }
+            let still = self.currentCalls(MicActivityMonitor.processesOnMic())
+            guard still.contains(where: { $0.appID == call.appID }),
                   MicActivityMonitor.shouldAutoStart(
                     settingEnabled: SettingsStore.shared.data.autoStartOnMic,
                     weAreCapturing: MicCapture.shared.isCapturing,
                     meetingActive: MeetingController.shared.isActive,
-                    conferencingAppRunning: ConferencingApps.aCallAppIsRunning() || broad),
-                  MicActivityMonitor.isRunning(MicActivityMonitor.currentDefaultInput())
+                    callOnMic: true)
             else { return }
-            let via = ConferencingApps.aCallAppIsRunning()
-                ? "per-call app \(ConferencingApps.runningCallApps())" : "broad mic-activity"
-            NSLog("RadioOperator auto-start: \(via) — arming meeting")
-            MeetingController.shared.start(autoStarted: true)
+            NSLog("RadioOperator auto-start: \(call.appID)\(call.browser ? " (web call)" : "") on the mic — arming meeting")
+            MeetingController.shared.start(autoStarted: true, callAppID: call.appID)
             self.requestNotificationAuthIfNeeded()
             MeetingController.notify(
                 title: "Recording started",
-                body: "A call was detected. Open Radio Operator to stop, or it stops itself if there's no audio.")
+                body: "\(call.name) call detected. It stops itself when the call ends, or if there's no audio.")
         }
     }
 

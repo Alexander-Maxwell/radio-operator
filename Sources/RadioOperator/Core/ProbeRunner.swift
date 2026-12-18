@@ -22,6 +22,24 @@ enum ProbeRunner {
             semaphore.wait()
             exit(0)
         }
+        // Call detection, live: which processes hold the mic and which of them
+        // count as a call. Window titles are matched, never printed.
+        if args.contains("--probe-calls") {
+            let onMic = MicActivityMonitor.processesOnMic()
+            print("process objects: \(MicActivityMonitor.processObjects().count), on the mic: \(onMic.count)")
+            for p in onMic {
+                print("on mic: pid \(p.pid) | \(p.bundleID.isEmpty ? "(no bundle id)" : p.bundleID)"
+                      + (p.enclosingAppID.map { " | inside \($0)" } ?? ""))
+            }
+            let calls = MainActor.assumeIsolated {
+                ConferencingApps.detectCalls(
+                    onMic: onMic, running: ConferencingApps.runningBundleIDs(),
+                    ownPID: ProcessInfo.processInfo.processIdentifier,
+                    windowTitles: { ConferencingApps.windowTitles(bundleID: $0) })
+            }
+            print(calls.isEmpty ? "call: none" : calls.map { "call: \($0.name) [\($0.appID)]" }.joined(separator: "\n"))
+            exit(0)
+        }
         if args.contains("--probe-mics") {
             let def = AudioInputDevices.defaultInput()
             print("default input: \(def?.name ?? "none") [\(def?.uid ?? "-")]")

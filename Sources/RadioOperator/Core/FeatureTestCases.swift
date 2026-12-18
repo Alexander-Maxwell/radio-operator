@@ -365,37 +365,152 @@ enum MiscFeatureTestCases {
         t.test("mic auto-start decision") { t in
             typealias M = MicActivityMonitor
             t.expect(M.shouldAutoStart(settingEnabled: true, weAreCapturing: false,
-                                       meetingActive: false, conferencingAppRunning: true),
-                     "idle + a call app is running + mic hot → start")
+                                       meetingActive: false, callOnMic: true),
+                     "idle + a call on the mic → start")
             t.expect(!M.shouldAutoStart(settingEnabled: false, weAreCapturing: false,
-                                        meetingActive: false, conferencingAppRunning: true),
+                                        meetingActive: false, callOnMic: true),
                      "feature off → never start")
             t.expect(!M.shouldAutoStart(settingEnabled: true, weAreCapturing: true,
-                                        meetingActive: false, conferencingAppRunning: true),
-                     "our own dictation/meeting is the cause → no self-trigger")
+                                        meetingActive: false, callOnMic: true),
+                     "our own dictation holds the mic → no self-trigger")
             t.expect(!M.shouldAutoStart(settingEnabled: true, weAreCapturing: false,
-                                        meetingActive: true, conferencingAppRunning: true),
+                                        meetingActive: true, callOnMic: true),
                      "a meeting is already live → no double-start")
             t.expect(!M.shouldAutoStart(settingEnabled: true, weAreCapturing: false,
-                                        meetingActive: false, conferencingAppRunning: false),
-                     "mic hot but no call app (a website, Photo Booth, our own probe) → never start")
+                                        meetingActive: false, callOnMic: false),
+                     "mic held but no call (a website, Photo Booth, our own probe) → never start")
         }
 
-        t.test("conferencing app detection") { t in
-            t.expect(ConferencingApps.isCallAppRunning(["com.apple.Safari", "us.zoom.xos"]),
-                     "Zoom (per-call) running → auto-start eligible")
-            t.expect(ConferencingApps.isCallAppRunning(["com.apple.FaceTime"]),
-                     "FaceTime (per-call) running → auto-start eligible")
-            t.expect(!ConferencingApps.isCallAppRunning(["com.tinyspeck.slackmacgap"]),
-                     "Slack is always-on — its presence must NOT arm auto-start")
-            t.expect(!ConferencingApps.isCallAppRunning(["com.microsoft.teams2", "com.hnc.Discord"]),
-                     "Teams/Discord are always-on too — never arm on their presence")
-            t.expect(!ConferencingApps.isCallAppRunning(["com.apple.Safari", "com.apple.Photos"]),
-                     "no call app among running apps → false")
-            t.expect(!ConferencingApps.isCallAppRunning([]),
-                     "nothing running → false")
-            t.expect(!ConferencingApps.isCallAppRunning(["com.warroom.radiooperator"]),
-                     "our own process is never a call app (the probe self-trigger)")
+        t.test("call detection: which process holds the mic") { t in
+            typealias C = ConferencingApps
+            let me: pid_t = 4242
+            let slack = "com.tinyspeck.slackmacgap"
+            let noTitles: (String) -> [String] = { _ in [] }
+            func calls(_ onMic: [MicProcess], running: Set<String> = [], broad: Bool = false,
+                       titles: @escaping (String) -> [String] = { _ in [] }) -> [String] {
+                C.detectCalls(onMic: onMic, running: running, ownPID: me, broad: broad,
+                              windowTitles: titles).map(\.appID)
+            }
+
+            // Slack open all day is not a call; Slack on the mic is.
+            t.expect(calls([], running: [slack]).isEmpty,
+                     "Slack running but NOT on the mic → no call")
+            t.expectEqual(calls([MicProcess(bundleID: slack, pid: 100)], running: [slack]), [slack],
+                          "Slack on the mic → call")
+            t.expectEqual(calls([MicProcess(bundleID: "com.tinyspeck.slackmacgap.helper", pid: 101,
+                                            enclosingAppID: slack)], running: [slack]), [slack],
+                          "Slack's helper on the mic counts as Slack")
+            t.expectEqual(calls([MicProcess(bundleID: "com.microsoft.teams2", pid: 102)]), ["com.microsoft.teams2"],
+                          "new Teams on the mic → call")
+            t.expectEqual(calls([MicProcess(bundleID: "us.zoom.CptHost", pid: 103)], running: ["us.zoom.xos"]),
+                          ["us.zoom.xos"], "Zoom's CptHost helper → Zoom while Zoom runs")
+            t.expect(calls([MicProcess(bundleID: "us.zoom.CptHost", pid: 103)], running: []).isEmpty,
+                     "a helper whose app is not running is not a call")
+            t.expectEqual(calls([MicProcess(bundleID: "com.apple.avconferenced", pid: 104)],
+                                running: ["com.apple.mobilephone"]), ["com.apple.FaceTime"],
+                          "FaceTime call run from the Phone app → FaceTime")
+
+            // Browsers need a Meet / Teams / Zoom window.
+            let chromeHelper = MicProcess(bundleID: "com.google.Chrome.helper", pid: 200,
+                                          enclosingAppID: "com.google.Chrome")
+            let meetTitles: (String) -> [String] = { id in
+                id == "com.google.Chrome" ? ["Inbox (3) - Gmail", "Meet - abc-defg-hij"] : [] }
+            t.expectEqual(calls([chromeHelper], running: ["com.google.Chrome"], titles: meetTitles),
+                          ["com.google.Chrome"], "browser on the mic with a \"Meet\" window → call")
+            t.expect(calls([chromeHelper], running: ["com.google.Chrome"],
+                           titles: { _ in ["Voice notes - Online dictation"] }).isEmpty,
+                     "browser on the mic with no call window → no call")
+            t.expect(calls([chromeHelper], running: ["com.google.Chrome"], titles: noTitles).isEmpty,
+                     "browser on the mic, titles unreadable (no Accessibility) → no call")
+            let arcHelper = MicProcess(bundleID: "company.thebrowser.browser.helper", pid: 201,
+                                       enclosingAppID: "company.thebrowser.dia")
+            t.expectEqual(calls([arcHelper], titles: { $0 == "company.thebrowser.dia" ? ["Microsoft Teams"] : [] }),
+                          ["company.thebrowser.dia"], "Dia's shared-ID helper resolves by bundle path")
+            t.expectEqual(calls([MicProcess(bundleID: "com.apple.WebKit.GPU", pid: 202)],
+                                running: ["com.apple.Safari"], titles: { _ in ["Zoom Meeting"] }),
+                          ["com.apple.Safari"], "Safari's WebKit GPU process on a Zoom page → call")
+            t.expectEqual(calls([MicProcess(bundleID: "com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan", pid: 203)]),
+                          ["com.google.Chrome.app.kjgfgldnnfoeklkmfkjfagphfepbbdan"],
+                          "Meet PWA is a call app on its own, no title needed")
+            t.expect(!C.isWebCallTitle("Meeting notes - Google Docs"), "\"Meeting\" is not \"Meet\"")
+            t.expect(!C.isWebCallTitle("Zoomies the cat"), "word boundary: Zoomies ≠ Zoom")
+
+            // Our own process is never a call.
+            t.expect(calls([MicProcess(bundleID: "", pid: me)]).isEmpty,
+                     "our own process on the mic → no call")
+            t.expect(calls([MicProcess(bundleID: C.ownBundleID, pid: 999)]).isEmpty,
+                     "another Radio Operator (the install gate's --probe-capture) → no call")
+            t.expect(calls([MicProcess(bundleID: C.ownBundleID, pid: me)], broad: true).isEmpty,
+                     "own process is never a call even with the broad setting")
+            t.expect(calls([MicProcess(bundleID: "", pid: me)], broad: true).isEmpty,
+                     "own PID with no bundle ID (unbundled debug build) → never a call, even broad")
+            t.expectEqual(calls([MicProcess(bundleID: "", pid: me), MicProcess(bundleID: slack, pid: 100)],
+                                running: [slack]), [slack],
+                          "our meeting + Slack on the mic → only Slack is the call")
+
+            // Non-call apps.
+            t.expect(calls([MicProcess(bundleID: "com.apple.PhotoBooth", pid: 300)]).isEmpty,
+                     "Photo Booth on the mic → no call")
+            t.expectEqual(calls([MicProcess(bundleID: "com.apple.PhotoBooth", pid: 300)], broad: true),
+                          ["com.apple.PhotoBooth"], "broad setting: any other app on the mic counts")
+            t.expectEqual(calls([MicProcess(bundleID: slack, pid: 100),
+                                 MicProcess(bundleID: "com.tinyspeck.slackmacgap.helper", pid: 101,
+                                            enclosingAppID: slack)], running: [slack]), [slack],
+                          "two Slack processes → one call")
+        }
+
+        t.test("auto-stop: call app off the mic 30 s AND quiet 60 s") { t in
+            let t0 = Date(timeIntervalSince1970: 1_000_000)
+            func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
+            let slack: Set<String> = ["com.tinyspeck.slackmacgap"]
+
+            t.expect(CallEndPolicy.ended(offMic: 30, quiet: 60), "30 s off + 60 s quiet → ended")
+            t.expect(!CallEndPolicy.ended(offMic: 29, quiet: 600), "off the mic < 30 s → not ended")
+            t.expect(!CallEndPolicy.ended(offMic: 600, quiet: 59), "quiet < 60 s → not ended")
+
+            // Auto-started on Slack; huddle runs, talk at 100 s, Slack leaves at 120 s.
+            var a = CallEndTracker(autoStarted: true, boundApp: "com.tinyspeck.slackmacgap", start: t0)
+            a.observeCalls(slack, at: at(5))
+            a.observeSound(at: at(100))
+            t.expectEqual(a.evaluate(now: at(110)), .none, "call still on the mic → keep recording")
+            a.observeCalls([], at: at(120))
+            t.expectEqual(a.evaluate(now: at(149)), .none, "29 s off the mic → wait")
+            t.expectEqual(a.evaluate(now: at(150)), .none, "30 s off but only 50 s quiet → wait")
+            t.expectEqual(a.evaluate(now: at(160)), .stop, "30+ s off and 60 s quiet → stop (auto-started)")
+            t.expectEqual(a.evaluate(now: at(161)), .none, "fires once")
+
+            // Talking continues after the app lets go (e.g. headset swap): no stop.
+            var b = CallEndTracker(autoStarted: true, boundApp: "com.tinyspeck.slackmacgap", start: t0)
+            b.observeCalls([], at: at(10))
+            b.observeSound(at: at(70))
+            t.expectEqual(b.evaluate(now: at(100)), .none, "sound 30 s ago → not quiet → keep")
+            t.expectEqual(b.evaluate(now: at(130)), .stop, "then a quiet minute → stop")
+
+            // App comes back on the mic before 30 s: the off-mic clock resets.
+            var c = CallEndTracker(autoStarted: true, boundApp: "com.tinyspeck.slackmacgap", start: t0)
+            c.observeCalls([], at: at(100))
+            c.observeCalls(slack, at: at(120))
+            c.observeCalls([], at: at(125))
+            t.expectEqual(c.evaluate(now: at(150)), .none, "off-mic clock restarted at 125 s")
+            t.expectEqual(c.evaluate(now: at(155)), .stop, "30 s after the second release → stop")
+
+            // Another call app on the mic doesn't keep a Slack-bound meeting alive.
+            var d = CallEndTracker(autoStarted: true, boundApp: "com.tinyspeck.slackmacgap", start: t0)
+            d.observeCalls(["us.zoom.xos"], at: at(10))
+            t.expectEqual(d.evaluate(now: at(70)), .stop, "bound app gone; Zoom on the mic is not this call")
+
+            // Manual meeting: binds to the first call app seen, then ASKS.
+            var m = CallEndTracker(autoStarted: false, boundApp: nil, start: t0)
+            m.observeCalls([], at: at(5))
+            t.expectEqual(m.evaluate(now: at(500)), .none, "manual meeting, no call app ever seen → never ends itself")
+            m.observeCalls(["com.google.Chrome"], at: at(510))
+            t.expectEqual(m.boundApp ?? "", "com.google.Chrome", "manual meeting binds to the call app seen")
+            m.observeCalls([], at: at(600))
+            t.expectEqual(m.evaluate(now: at(630)), .ask, "manual meeting → ask, never stop")
+            t.expectEqual(m.evaluate(now: at(700)), .none, "asked once per off-mic stretch")
+            m.observeCalls(["com.google.Chrome"], at: at(710))
+            m.observeCalls([], at: at(720))
+            t.expectEqual(m.evaluate(now: at(750)), .ask, "call came back and ended again → ask again")
         }
 
         t.test("phantom auto-start discard") { t in
