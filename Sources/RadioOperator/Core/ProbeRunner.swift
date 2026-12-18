@@ -40,6 +40,15 @@ enum ProbeRunner {
             print(calls.isEmpty ? "call: none" : calls.map { "call: \($0.name) [\($0.appID)]" }.joined(separator: "\n"))
             exit(0)
         }
+        if let i = args.firstIndex(of: "--probe-echo-note") {
+            guard args.count > i + 1,
+                  let content = try? String(contentsOfFile: args[i + 1], encoding: .utf8) else {
+                print("usage: RadioOperator --probe-echo-note <meeting-note.md>")
+                exit(2)
+            }
+            print(EchoNoteProbe.report(content))
+            exit(0)
+        }
         if args.contains("--probe-mics") {
             let def = AudioInputDevices.defaultInput()
             print("default input: \(def?.name ?? "none") [\(def?.uid ?? "-")]")

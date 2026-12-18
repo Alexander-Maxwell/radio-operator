@@ -16,6 +16,14 @@ Radio Operator's call detection and auto-stop port ideas and code from Yogurt
   `Sources/RadioOperator/Audio/ConferencingApps.swift`,
   `Sources/RadioOperator/Audio/CallEndTracker.swift`.
 
+### Echo sweep
+
+The echo sweep (`Sources/RadioOperator/Speech/EchoSweep.swift`) and the echo
+evidence detector (`Sources/RadioOperator/Audio/EchoDetector.swift`) are Swift
+ports of Yogurt's `app/src/main/asr/echo.ts` and `app/src/main/asr/echoDetect.ts`
+(https://github.com/FrigadeHQ/yogurt, commit 49caa55), with their thresholds and
+rules kept.
+
 Yogurt is distributed under the MIT License:
 
 ```

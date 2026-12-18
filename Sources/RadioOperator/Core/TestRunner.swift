@@ -38,6 +38,7 @@ enum TestRunner {
     static let coreSuites: [(name: String, run: (TestContext) -> Void)] = [
         ("CleanupEngine", CleanupEngineTestCases.run),
         ("TranscriptAssembler", TranscriptAssemblerTestCases.run),
+        ("EchoSweep", EchoSweepTestCases.run),
         ("NotesStore", NotesStoreTestCases.run),
         ("HistoryStore", HistoryStoreTestCases.run),
         ("MiscFeature", MiscFeatureTestCases.run),

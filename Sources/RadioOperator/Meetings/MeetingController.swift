@@ -36,6 +36,9 @@ final class MeetingController: ObservableObject {
     private let tap = SystemAudioTap()
     private var micToken: UUID?
     private var assembler = TranscriptAssembler()
+    /// Loudness envelopes of both tracks: proves (or not) that the far side's
+    /// voice reaches the mic, for the echo sweep. nil when echo filtering is off.
+    private var echoMonitor: EchoMonitor?
     private var noteURL: URL?
     private var startedAt: Date?
     private var elapsedTimer: Timer?
@@ -139,6 +142,18 @@ final class MeetingController: ObservableObject {
             echoGuard: echoMode.resolved(onSpeakers: onSpeakers))
         let start = Date()
         startedAt = start
+        // Echo sweep (Auto and On): hides Me lines that copy Them lines, but only
+        // once the audio proves the far side reaches the mic. With headphones no
+        // echo is heard, so nothing is hidden.
+        if echoMode != .off {
+            let monitor = EchoMonitor(origin: start)
+            echoMonitor = monitor
+            assembler.echoOrigin = start
+            assembler.trackStart = { monitor.start(of: $0) }
+            assembler.echoEvidence = { monitor.evidence() }
+        } else {
+            echoMonitor = nil
+        }
 
         AppState.shared.meetingActive = true
         AppState.shared.meetingStartedAt = start
@@ -237,6 +252,7 @@ final class MeetingController: ObservableObject {
         MicCapture.shared.voiceProcessing = SettingsStore.shared.data.micEchoCancellation
         do {
             let micRecorder = self.micRecorder
+            let micEcho = self.echoMonitor
             let meGate = LevelGate()
             let soundClock = self.soundClock
             // Build/start the engine OFF the main actor: engine.start() and the
@@ -248,6 +264,7 @@ final class MeetingController: ObservableObject {
                 try MicCapture.shared.subscribe(format: format, onBuffer: { buffer in
                     mic.feed(buffer)
                     micRecorder?.write(buffer)
+                    micEcho?.feed(.me, buffer: buffer)
                 }, onLevel: { level in
                     soundClock.mark(level)
                     // Fires per audio buffer; gate before touching the MainActor.
@@ -272,11 +289,13 @@ final class MeetingController: ObservableObject {
         }
 
         let systemRecorder = self.systemRecorder
+        let themEcho = self.echoMonitor
         let themGate = LevelGate()
         let soundClock = self.soundClock
         tap.onBuffer = { buffer in
             system.feed(buffer)
             systemRecorder?.write(buffer)
+            themEcho?.feed(.them, buffer: buffer)
             // Tap buffers arrive converted to the analyzer format (often
             // int16), which rmsLevel can't read — amplitude(of:) can. Same
             // ×12 UI gain as the mic meter.
@@ -559,8 +578,24 @@ final class MeetingController: ObservableObject {
             utterances: assembler.utterances,
             degradedMicOnly: AppState.shared.meetingDegradedNoTap,
             userNotes: userNotes,
-            liveAnswers: liveAnswers)
+            liveAnswers: liveAnswers,
+            diagnostics: echoDiagnostics())
         try? content.write(to: noteURL, atomically: true, encoding: .utf8)
+    }
+
+    /// Frontmatter lines for the echo sweep (empty when it is off).
+    private func echoDiagnostics() -> [(String, String)] {
+        guard let monitor = echoMonitor else { return [] }
+        let s = monitor.summary()
+        var out: [(String, String)] = [
+            ("echo_audio", s.heard ? "heard" : "not heard"),
+            ("echo_windows", "\(s.echoWindows)/\(s.activeWindows)"),
+            ("echo_hidden_me_lines", "\(assembler.echoHiddenCount)"),
+        ]
+        if assembler.echoGuardDropped > 0 {
+            out.append(("echo_guard_dropped", "\(assembler.echoGuardDropped)"))
+        }
+        return out
     }
 
     private func channelFailed(_ channel: Speaker, message: String) {
@@ -660,9 +695,20 @@ final class MeetingController: ObservableObject {
             await self.systemTranscriber?.finishAndWait(timeout: 4.0)
             self.micRecorder?.finish()
             self.systemRecorder?.finish()
+            // Let the last envelope blocks land before the sweep reads them.
+            if let monitor = self.echoMonitor {
+                await Task.detached { monitor.drain() }.value
+            }
 
             await MainActor.run {
-                let utterances = self.assembler.finish()
+                // Echo sweep before the transcript is saved and summarized: the
+                // system track is the clean copy, so Me copies of Them lines are
+                // hidden (counted in the note's frontmatter; audio is untouched).
+                let utterances = self.assembler.finish(sweep: self.echoMonitor?.evidence())
+                if let monitor = self.echoMonitor {
+                    let s = monitor.summary()
+                    NSLog("RadioOperator echo sweep — audio=\(s.heard ? "heard" : "not heard") windows=\(s.echoWindows)/\(s.activeWindows) offsetMs=\(s.offsetMs.map { String(Int($0)) } ?? "none") hidden=\(self.assembler.echoHiddenCount) guardDropped=\(self.assembler.echoGuardDropped)")
+                }
                 AppState.shared.meetingUtterances = utterances
                 AppState.shared.meetingVolatileMe = ""
                 AppState.shared.meetingVolatileThem = ""
@@ -802,6 +848,10 @@ final class MeetingController: ObservableObject {
         micRecorder = nil
         systemRecorder = nil
         tap.onBuffer = nil
+        // Drop the envelopes (about 6 MB); the swept transcript is already saved.
+        echoMonitor = nil
+        assembler.echoEvidence = nil
+        assembler.trackStart = nil
         elapsedTimer?.invalidate()
         elapsedTimer = nil
         watchdogTimer?.invalidate()

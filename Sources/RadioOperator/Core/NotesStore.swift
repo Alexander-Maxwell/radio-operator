@@ -294,7 +294,8 @@ final class NotesStore {
     nonisolated static func renderNote(title: String, start: Date, durationSeconds: Int,
                                        summaryMarkdown: String, utterances: [Utterance],
                                        degradedMicOnly: Bool, userNotes: String = "",
-                                       liveAnswers: String = "") -> String {
+                                       liveAnswers: String = "",
+                                       diagnostics: [(String, String)] = []) -> String {
         let iso = ISO8601DateFormatter()
         let tf = DateFormatter()
         tf.dateFormat = "HH:mm:ss"
@@ -305,6 +306,7 @@ final class NotesStore {
         lines.append("duration_seconds: \(durationSeconds)")
         lines.append("summary: pending")
         lines.append("source: Radio Operator")
+        for (key, value) in diagnostics { lines.append("\(key): \(value)") }
         lines.append("tags: [meeting]")
         lines.append("---")
         lines.append("")
