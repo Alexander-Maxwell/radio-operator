@@ -508,7 +508,7 @@ struct MeetingsPane: View {
                     }
                     cardDivider()
                     SettingRow(title: "Echo guard",
-                               desc: "Filters the far side out of the “Me” channel. Auto turns on for any speakers (built-in or external); headphones give the cleanest transcript.") {
+                               desc: "Filters the far side out of the “Me” channel. Auto and On also hide “Me” lines that copy the far side, but only once the audio proves your speakers reach the mic; with headphones nothing is hidden. Off disables both.") {
                         Picker("", selection: $settings.data.echoGuardMode) {
                             ForEach(EchoGuardMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
                         }

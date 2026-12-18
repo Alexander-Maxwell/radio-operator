@@ -24,6 +24,43 @@ final class TranscriptAssembler {
     /// Current in-progress hypothesis for the system-audio channel; "" when none.
     private(set) var volatileThem: String = ""
 
+    // MARK: Echo sweep state
+
+    /// One final as it arrived, before merging. The echo sweep judges these, not
+    /// the merged utterances (a merged Me turn can hold both the person's words
+    /// and a copy of theirs).
+    struct Segment: Equatable {
+        let speaker: Speaker
+        let text: String
+        let start: Date
+        let end: Date
+        /// Seconds from the start of this channel's audio stream, when known.
+        let audioStart: TimeInterval?
+        let audioEnd: TimeInterval?
+        /// A Me line the echo sweep found to be a copy of a Them line. Hidden from
+        /// the transcript, kept here (and in any retained audio).
+        var hidden = false
+    }
+
+    /// Every final that entered the transcript, in arrival order (hidden ones included).
+    private(set) var segments: [Segment] = []
+
+    /// Live echo evidence from the audio (EchoMonitor). nil: no sweep while live.
+    var echoEvidence: (() -> EchoEvidence)?
+
+    /// Maps a channel to the wall-clock moment its audio stream started, so a
+    /// final's `audioStart` lands on the same timeline as the loudness envelopes.
+    var trackStart: ((Speaker) -> Date?)?
+
+    /// The zero of the echo timeline (ms). Defaults to the Unix epoch.
+    var echoOrigin = Date(timeIntervalSince1970: 0)
+
+    /// Me lines hidden as echo by the sweep (live and at finish).
+    var echoHiddenCount: Int { segments.filter(\.hidden).count }
+
+    /// Me finals the older text-only echo guard dropped (never kept as segments).
+    private(set) var echoGuardDropped = 0
+
     init(mergeWindow: TimeInterval = 2.0, echoGuard: Bool = false) {
         self.mergeWindow = mergeWindow
         self.echoGuard = echoGuard
@@ -55,24 +92,82 @@ final class TranscriptAssembler {
 
         if echoGuard, event.channel == .me,
            isLikelyEcho(meText: text, start: start, end: end) {
+            echoGuardDropped += 1
             return false
         }
 
+        var segment = Segment(speaker: event.channel, text: text, start: start, end: end,
+                              audioStart: event.audioStart, audioEnd: event.audioEnd)
+
+        // Live sweep: a Me final that copies a Them line already in, while the
+        // audio has proven echo. The finish sweep re-judges every line.
+        if event.channel == .me, let evidence = echoEvidence?(), evidence.echo {
+            let them = segments.filter { $0.speaker == .them }.map(echoSegment)
+            if EchoSweep.verdict(echoSegment(segment), them: them, evidence: evidence).isEcho {
+                segment.hidden = true
+                segments.append(segment)
+                return false
+            }
+        }
+
+        segments.append(segment)
         insert(Utterance(speaker: event.channel, text: text, start: start, end: end))
         return true
     }
 
     /// Clears volatiles and returns the final utterance list.
-    func finish() -> [Utterance] {
+    ///
+    /// With `sweep` evidence, every Me final is judged again against every Them
+    /// final (Them lines can arrive after the Me copy), and the transcript is
+    /// rebuilt without the echoes. Without echo heard in the audio nothing is hidden.
+    func finish(sweep evidence: EchoEvidence? = nil) -> [Utterance] {
         volatileMe = ""
         volatileThem = ""
+        if let evidence {
+            applySweep(evidence)
+        }
         return utterances
     }
 
     func reset() {
         utterances = []
+        segments = []
+        echoGuardDropped = 0
         volatileMe = ""
         volatileThem = ""
+    }
+
+    // MARK: - Echo sweep
+
+    /// A segment on the echo timeline (ms from `echoOrigin`). With the track's
+    /// start and the analyzer's audio times, the span is where the words sit in
+    /// the audio; otherwise the wall-clock span is the best there is.
+    func echoSegment(_ s: Segment) -> EchoSegment {
+        if let a = s.audioStart, let b = s.audioEnd, b >= a,
+           let track = trackStart?(s.speaker) {
+            let base = track.timeIntervalSince(echoOrigin)
+            return EchoSegment(startMs: (base + a) * 1000, endMs: (base + b) * 1000, text: s.text)
+        }
+        return EchoSegment(startMs: s.start.timeIntervalSince(echoOrigin) * 1000,
+                           endMs: s.end.timeIntervalSince(echoOrigin) * 1000, text: s.text)
+    }
+
+    private func applySweep(_ evidence: EchoEvidence) {
+        let meIdx = segments.indices.filter { segments[$0].speaker == .me }
+        let them = segments.filter { $0.speaker == .them }.map(echoSegment)
+        let hits = Set(EchoSweep.echoIndices(me: meIdx.map { echoSegment(segments[$0]) },
+                                              them: them, evidence: evidence))
+        var changed = false
+        for (k, i) in meIdx.enumerated() {
+            let hide = hits.contains(k)
+            if segments[i].hidden != hide { segments[i].hidden = hide; changed = true }
+        }
+        guard changed else { return }
+        // Rebuild in arrival order: the same merges as live, minus the hidden lines.
+        utterances = []
+        for s in segments where !s.hidden {
+            insert(Utterance(speaker: s.speaker, text: s.text, start: s.start, end: s.end))
+        }
     }
 
     // MARK: - Private
